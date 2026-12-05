@@ -855,7 +855,14 @@ func (k *Keyring[U]) removeAuthenticator(r *web.Request, user *U, id, password s
 		if err != nil {
 			return err
 		}
-		found, ok := find(all, id)
+		// An unconfirmed one is the user's to remove too, as the PHP
+		// package's remove() finds any they own, gauged against the
+		// confirmed ones.
+		unconfirmed, err := loadUnconfirmed(ctx, k.config, owner)
+		if err != nil {
+			return err
+		}
+		found, ok := find(slices.Concat(all, managedOf(unconfirmed)), id)
 		if !ok {
 			outcome = notOwned
 
@@ -988,7 +995,13 @@ func (k *Keyring[U]) ForceRemoveAuthenticator(ctx context.Context, user *U, id s
 		if err != nil {
 			return err
 		}
-		found, ok := find(all, id)
+		// An unconfirmed one goes too, as the PHP package's forceRemove()
+		// takes any the user owns, gauged against the confirmed ones.
+		unconfirmed, err := loadUnconfirmed(ctx, k.config, owner)
+		if err != nil {
+			return err
+		}
+		found, ok := find(slices.Concat(all, unconfirmed), id)
 		if !ok {
 			return nil
 		}
@@ -1052,10 +1065,16 @@ func (k *Keyring[U]) ForceRemoveAuthenticators(ctx context.Context, user *U, fac
 // forceRemoveEach removes each of the user's authenticators chosen picks,
 // as ForceRemoveAuthenticator removes it.
 func (k *Keyring[U]) forceRemoveEach(ctx context.Context, user *U, chosen func(authenticator) bool) ([]AuthenticatorRemoved[U], error) {
-	all, err := loadAuthenticators(ctx, k.config, accountOf(k.config, user), false)
+	owner := accountOf(k.config, user)
+	all, err := loadAuthenticators(ctx, k.config, owner, false)
 	if err != nil {
 		return nil, err
 	}
+	unconfirmed, err := loadUnconfirmed(ctx, k.config, owner)
+	if err != nil {
+		return nil, err
+	}
+	all = append(all, unconfirmed...)
 
 	// Recovery codes last, so they go with the last factor they back up,
 	// as they would if the user removed it, rather than on their own.
