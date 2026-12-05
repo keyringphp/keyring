@@ -404,16 +404,16 @@ func (k *Keyring[U]) stopImpersonating(r *web.Request) *web.Response {
 
 // impersonationAnswer is a start's or a stop's answer, as the PHP
 // package's ImpersonationController::answer(): the status, with nothing
-// the browser cached for the other account left, and an Inertia visit
+// the browser stored for the other account left, and an Inertia visit
 // loads the next page in full rather than swapping it into a page that
 // was the other account's.
 func (k *Keyring[U]) impersonationAnswer(r *web.Request, status, url string) *web.Response {
 	if len(r.Header.Values("X-Inertia")) == 0 {
-		return clearSiteData(statusAnswerTo(r, status, url))
+		return clearSiteStorage(statusAnswerTo(r, status, url))
 	}
 	r.Session().Flash("status", status)
 
-	return clearSiteData(loadInFullOrRedirect(r, url))
+	return clearSiteStorage(loadInFullOrRedirect(r, url))
 }
 
 // loadInFullOrRedirect sends the browser to url, an Inertia visit with a
@@ -452,7 +452,7 @@ func (k *Keyring[U]) impersonationEndedAnswer(r *web.Request, reason, intended s
 
 	url := k.impersonationURL(r, k.config.Impersonation.ReturnURL)
 	if wantsJSON(r) {
-		return clearSiteData(web.JSON(struct {
+		return clearSiteStorage(web.JSON(struct {
 			Status   string `json:"status"`
 			Message  string `json:"message"`
 			Redirect string `json:"redirect"`
@@ -460,7 +460,7 @@ func (k *Keyring[U]) impersonationEndedAnswer(r *web.Request, reason, intended s
 	}
 	r.Session().Flash("status", "impersonation-ended")
 
-	return clearSiteData(loadInFullOrRedirect(r, url))
+	return clearSiteStorage(loadInFullOrRedirect(r, url))
 }
 
 // currentRecord is the record the request's session is on, or nil.
@@ -1008,9 +1008,20 @@ func (k *Keyring[U]) endImpersonation(r *web.Request, parked *parkedImpersonatio
 	// Another request ended it first. This request's copy of the session
 	// is a stale one, so it's emptied, to be signed out rather than end it
 	// again, and nothing else is touched, "remember me" cookies included.
+	// When the other request claimed it just now, its answer may still be
+	// on its way, and hands the browser the session it goes on with, so
+	// this one's is neither saved nor sent back: it may reach the browser
+	// after the other's, and its new session cookie would sign the browser
+	// out. Its old ID was destroyed, so the browser holding it on until the
+	// other answer arrives leads nowhere. A copy sent later gets the new,
+	// empty session, so a browser that never got the other answer isn't
+	// left on one that keeps ending.
 	if !claimImpersonationEnd(r, handle, expiresAt) {
 		r.Session().Invalidate()
 		noteImpersonationSettled(r)
+		if impersonationEndClaimedJustNow(r, handle) {
+			noteImpersonationLeft(r)
+		}
 
 		return endedLost, nil
 	}
@@ -1419,7 +1430,7 @@ func claimImpersonationEnd(r *web.Request, handle string, expiresAt int64) bool 
 		return true
 	}
 	lasts := max(0, expiresAt-unixNow(r)) + int64(config.From(r).Session.Lifetime/time.Second) + 60
-	claimed, err := cache.Add(r, key, true, time.Duration(lasts)*time.Second)
+	claimed, err := cache.Add(r, key, unixNow(r), time.Duration(lasts)*time.Second)
 	if err != nil {
 		laravel.Report(r, err)
 
@@ -1427,6 +1438,20 @@ func claimImpersonationEnd(r *web.Request, handle string, expiresAt int64) bool 
 	}
 
 	return claimed
+}
+
+// impersonationEndClaimedJustNow reports whether the end of the
+// impersonation with this handle was claimed in the last few seconds
+// (replacedSentWithin), so the request that claimed it may still be on its
+// way to the browser, as the PHP package's claimedJustNow().
+func impersonationEndClaimedJustNow(r *web.Request, handle string) bool {
+	key, err := impersonationEndKey(r, handle)
+	if err != nil {
+		return false
+	}
+	at, found, err := cache.Get[int64](r, key)
+
+	return err == nil && found && unixNow(r) < at+replacedSentWithin
 }
 
 // unclaimImpersonationEnd gives up a claim this request couldn't see
@@ -1563,8 +1588,8 @@ var errNotImpersonating = errors.New("keyring: nobody is being impersonated in t
 // session falls short, starting nothing. A refusal is an
 // [ImpersonationRefusedError], logged on the impersonator's account. Put
 // it on a POST in the web group, with [BlockSession] and
-// [RefuseWhileImpersonating] before it, and answer with Clear-Site-Data
-// as Keyring's route does.
+// [RefuseWhileImpersonating] before it, and answer with
+// Clear-Site-Data: "storage" as Keyring's route does.
 func (k *Keyring[U]) Impersonate(r *web.Request, user *U) (*web.Response, error) {
 	impersonator := auth.User[U](r)
 	if impersonator == nil {

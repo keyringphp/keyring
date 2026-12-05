@@ -131,7 +131,8 @@ async fn start(mut browser: Browser<'_>) -> laravel::Result<(Browser<'_>, i64)> 
         .post(&format!("/impersonate/{taylor}"), json!({}))
         .await
         .assert_ok()
-        .assert_json_path("status", "impersonation-started");
+        .assert_json_path("status", "impersonation-started")
+        .assert_header("clear-site-data", "\"storage\"");
 
     Ok((browser, taylor))
 }
@@ -169,13 +170,14 @@ fn assert_back(answer: &laravel::testing::TestResponse) {
     answer
         .assert_status(409)
         .assert_json_path("status", "impersonation-ended")
-        .assert_header("clear-site-data", "\"cache\", \"storage\"");
+        .assert_header("clear-site-data", "\"storage\"");
 }
 
 fn assert_signed_out(answer: &laravel::testing::TestResponse) {
     answer
         .assert_status(401)
-        .assert_json_path("status", "signed-out");
+        .assert_json_path("status", "signed-out")
+        .assert_header("clear-site-data", "\"cache\", \"storage\"");
 }
 
 #[laravel::test(app = app)]
@@ -200,7 +202,11 @@ async fn a_banner_says_who_is_impersonating_and_until_when(
     assert!(banner["startedAt"].as_str().unwrap().ends_with("+00:00"));
     assert!(banner["expiresAt"].as_str().unwrap() > banner["startedAt"].as_str().unwrap());
 
-    browser.delete("/impersonate").await.assert_ok();
+    browser
+        .delete("/impersonate")
+        .await
+        .assert_ok()
+        .assert_header("clear-site-data", "\"storage\"");
     browser
         .get("/banner")
         .await
@@ -606,9 +612,41 @@ async fn the_user_changing_their_password_sends_the_admin_back(
     Ok(())
 }
 
+/// Whether the answer sets the cookie with this name.
+fn sets_cookie(answer: &laravel::testing::TestResponse, name: &str) -> bool {
+    answer.headers().get_all("set-cookie").iter().any(|header| {
+        header
+            .to_str()
+            .unwrap_or_default()
+            .starts_with(&format!("{name}="))
+    })
+}
+
 /// Sessions kept in their cookie, so a copy of one is the whole session.
 fn cookie_sessions() -> Application {
     configured_with(|_| {}, vec![("SESSION_DRIVER", "cookie")])
+}
+
+// A browser that never got the other request's answer isn't left on a
+// session that keeps ending.
+#[laravel::test(app = cookie_sessions)]
+async fn a_copy_sent_long_after_another_request_ended_it_is_signed_out_on_a_new_session(
+    app: Application,
+) -> laravel::Result<()> {
+    let (mut browser, _) = impersonating(&app).await?;
+    let mut copy = Browser::new(&app, "Admin's browser");
+    for (name, value) in browser.cookies() {
+        copy.hold(&name, &value);
+    }
+    browser.delete("/impersonate").await.assert_ok();
+
+    app.travel(Duration::from_secs(30));
+    let answer = copy.get("/user/sessions").await;
+
+    assert_signed_out(answer);
+    assert!(sets_cookie(answer, &laravel::config().session.cookie));
+
+    Ok(())
 }
 
 #[laravel::test(app = cookie_sessions)]
@@ -624,21 +662,20 @@ async fn a_copy_that_finds_it_over_after_another_request_ended_it_leaves_it_to_t
     browser.delete("/impersonate").await.assert_ok();
 
     // The copy still holds the impersonation, on a record that has ended.
+    // Sent just after the stop, its answer could reach the browser after
+    // the stop's: it gives it no session of its own, and doesn't clear the
+    // cache, which Chromium waits on.
     let answer = copy.get("/user/sessions").await;
-    assert_signed_out(answer);
-    // Nothing of the browser's "remember me" is touched: the other
+    answer
+        .assert_status(401)
+        .assert_json_path("status", "signed-out")
+        .assert_header("clear-site-data", "\"storage\"");
+    // Nothing of the browser's "remember me" is touched either: the other
     // request's answer is the one that counts.
-    assert!(answer.cookie("remembered_session").is_none());
-    assert!(
-        !answer
-            .headers()
-            .get_all("set-cookie")
-            .iter()
-            .any(|header| header
-                .to_str()
-                .unwrap_or_default()
-                .starts_with("remembered_session"))
-    );
+    let session = laravel::config().session.cookie.clone();
+    for name in ["remembered_session", session.as_str(), "XSRF-TOKEN"] {
+        assert!(!sets_cookie(answer, name), "the copy's answer set {name}");
+    }
     // Announced and logged once, by the stop, which went back.
     let ended = logged(taylor, "impersonation_ended").await?;
     assert_eq!(ended.len(), 1);
