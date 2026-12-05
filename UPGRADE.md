@@ -17,6 +17,18 @@ These refusals are thrown as `Keyring\Exceptions\Refused`, a `ValidationExceptio
 
 A `FailedResponse` of your own now also answers a sign in refused as it completed: a right proof for an account your app keeps out, or one a change to the account ended meanwhile, such as a password reset. Keyring threw its own refusal there before, so the two answers could differ. `$context->keptOut` is `true` for those; answer them as you answer a wrong proof. See [Responses](docs/sign-in-flow.md#responses).
 
+### Published Config
+
+If you published `config/keyring.php`, you may add the `last_login_method` section. Leaving it out is the same.
+
+```php
+'last_login_method' => [
+    'cookie' => null,
+    'cookie_lifetime' => '30d',
+    'http_only' => false,
+],
+```
+
 ## From 0.5.0 to 0.5.1
 
 ### Laravel 13.44.1
