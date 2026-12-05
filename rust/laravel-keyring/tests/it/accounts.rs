@@ -5,11 +5,15 @@
 
 use crate::support;
 
+use std::time::Duration;
+
 use laravel::Application;
 use laravel::db;
 use laravel::testing::prelude::*;
+use laravel_keyring::{Input, ResetsUserPasswords, UpdatesUserPasswords};
+use tokio::sync::Notify;
 
-use self::support::{Browser, PASSWORD, User, Users, user};
+use self::support::{Accounts, Browser, PASSWORD, User, Users, user};
 
 pub(crate) const EMAIL: &str = "taylor@example.test";
 pub(crate) const NEW_PASSWORD: &str = "saffron kettle orbit meadow";
@@ -526,6 +530,495 @@ async fn a_first_password_set_from_a_session_is_dated_until_a_reset(
         .await
         .assert_ok();
     assert!(set_at().await?.is_none());
+
+    Ok(())
+}
+
+/// A password action whose write lands only once the test lets it, after
+/// Keyring has stopped the action at its deadline and answered: as a
+/// statement the action had sent, or a commit it began, which Laravel for
+/// Rust finishes in a task of its own, can land after the action's future
+/// is dropped.
+struct SavesLate(&'static Notify);
+
+static RESET_LANDS: Notify = Notify::const_new();
+static CHANGE_LANDS: Notify = Notify::const_new();
+
+impl SavesLate {
+    async fn save(&self, user: &User) -> laravel::Result<()> {
+        use laravel::auth::UserProvider;
+
+        let (user, lands) = (user.clone(), self.0);
+        let hash = laravel::hash::make(NEW_PASSWORD).await?;
+        laravel::task::background(async move {
+            lands.notified().await;
+            Users.update_password(&user, &hash).await
+        })?;
+
+        std::future::pending().await
+    }
+}
+
+impl ResetsUserPasswords<User> for SavesLate {
+    async fn reset(&self, user: &User, _input: Input) -> laravel::Result<()> {
+        self.save(user).await
+    }
+}
+
+impl UpdatesUserPasswords<User> for SavesLate {
+    async fn update(&self, user: &User, _input: Input) -> laravel::Result<()> {
+        self.save(user).await
+    }
+}
+
+fn saving_late() -> Application {
+    let app = support::configure_with(
+        |keyring| {
+            keyring.features.reset_passwords = true;
+            keyring.features.update_passwords = true;
+        },
+        |provider| {
+            provider
+                .reset_user_passwords_using(SavesLate(&RESET_LANDS))
+                .update_user_passwords_using(SavesLate(&CHANGE_LANDS))
+        },
+    )
+    .create();
+    app.freeze_second();
+    app
+}
+
+/// Let the late write land, and wait until it has.
+async fn land(lands: &Notify, id: i64) -> laravel::Result<()> {
+    let password = || async {
+        db::query!("SELECT password FROM users WHERE id = {id}")
+            .scalar::<String>()
+            .await
+    };
+    let before = password().await?;
+    lands.notify_one();
+
+    for _ in 0..250 {
+        if password().await? != before {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    panic!("the late write didn't land");
+}
+
+async fn ended_sessions() -> laravel::Result<Vec<String>> {
+    db::query!(
+        "SELECT end_reason FROM keyring_sessions WHERE revoked_at IS NOT NULL AND replaced_by IS NULL"
+    )
+    .select()
+    .await?
+    .iter()
+    .map(|row| row.try_get::<String>("end_reason"))
+    .collect()
+}
+
+async fn reset_links() -> laravel::Result<Option<i64>> {
+    db::query!("SELECT COUNT(*) FROM password_reset_tokens")
+        .scalar::<i64>()
+        .await
+}
+
+// Its outcome is unknown, so it fails, and does what a reset that saved
+// does to whoever knew the old password, in case the write lands later.
+#[laravel::test(app = saving_late)]
+async fn a_reset_stopped_at_its_deadline_signs_out_as_one_that_saved(
+    app: Application,
+) -> laravel::Result<()> {
+    let id = user(EMAIL).await?;
+    let (kind, now) = (support::MORPH_CLASS, laravel::now());
+    db::query!(
+        "INSERT INTO keyring_authenticators
+            (id, authenticatable_type, authenticatable_id, factor, name, confirmed_at, created_at, updated_at)
+        VALUES ('linked', {kind}, {id}, 'sso', 'GitHub', {now}, {now}, {now})"
+    )
+    .insert()
+    .await?;
+    php_reset_link(EMAIL, 0).await?;
+    let mut signed_in = Browser::new(&app, "Browser 1");
+    signed_in.sign_in(EMAIL, PASSWORD).await.assert_ok();
+
+    Browser::new(&app, "Browser 2")
+        .post("/reset-password", reset_form(NEW_PASSWORD))
+        .await
+        .assert_server_error();
+    land(&RESET_LANDS, id).await?;
+
+    assert_eq!(ended_sessions().await?, ["password_reset"]);
+    let linked = db::query!("SELECT COUNT(*) FROM keyring_authenticators WHERE factor = 'sso'")
+        .scalar::<i64>()
+        .await?;
+    assert_eq!(linked, Some(0));
+    assert_eq!(reset_links().await?, Some(0));
+
+    Ok(())
+}
+
+#[laravel::test(app = saving_late)]
+async fn a_change_stopped_at_its_deadline_ends_what_the_old_password_started(
+    app: Application,
+) -> laravel::Result<()> {
+    let id = user(EMAIL).await?;
+    let mut browser = Browser::new(&app, "Browser 1");
+    let mut elsewhere = Browser::new(&app, "Browser 2");
+    browser.sign_in(EMAIL, PASSWORD).await.assert_ok();
+    elsewhere.sign_in(EMAIL, PASSWORD).await.assert_ok();
+    php_reset_link(EMAIL, 0).await?;
+
+    browser
+        .put("/user/password", change_form(PASSWORD, NEW_PASSWORD))
+        .await
+        .assert_server_error();
+    land(&CHANGE_LANDS, id).await?;
+
+    assert_eq!(ended_sessions().await?, ["password_changed"]);
+    assert_eq!(reset_links().await?, Some(0));
+
+    Ok(())
+}
+
+/// A password action that saves, then does what its name says: forgets
+/// the reset links' table, so using up the link fails, or hangs, so the
+/// client gives up and goes away before the action is stopped.
+#[derive(Clone, Copy)]
+enum SavesThen {
+    DropsTheLinks,
+    Hangs,
+}
+
+impl SavesThen {
+    async fn save(self, user: &User, input: Input) -> laravel::Result<()> {
+        Accounts.reset(user, input).await?;
+
+        match self {
+            Self::DropsTheLinks => {
+                db::query!("DROP TABLE password_reset_tokens")
+                    .update()
+                    .await?;
+
+                Ok(())
+            }
+            Self::Hangs => std::future::pending().await,
+        }
+    }
+}
+
+impl ResetsUserPasswords<User> for SavesThen {
+    async fn reset(&self, user: &User, input: Input) -> laravel::Result<()> {
+        self.save(user, input).await
+    }
+}
+
+impl UpdatesUserPasswords<User> for SavesThen {
+    async fn update(&self, user: &User, input: Input) -> laravel::Result<()> {
+        self.save(user, input).await
+    }
+}
+
+fn saving_then(then: SavesThen) -> Application {
+    let app = support::configure_with(
+        |keyring| {
+            keyring.features.reset_passwords = true;
+            keyring.features.update_passwords = true;
+        },
+        move |provider| {
+            provider
+                .reset_user_passwords_using(then)
+                .update_user_passwords_using(then)
+        },
+    )
+    .create();
+    app.freeze_second();
+    app
+}
+
+fn saving_then_dropping_the_links() -> Application {
+    saving_then(SavesThen::DropsTheLinks)
+}
+
+fn saving_then_hanging() -> Application {
+    saving_then(SavesThen::Hangs)
+}
+
+/// Wait until the sessions ended are `reasons`, as a task the request left
+/// running ends them.
+async fn sessions_end(reasons: &[&str]) -> laravel::Result<()> {
+    for _ in 0..750 {
+        if ended_sessions().await? == reasons {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    panic!("the sessions ended are {:?}", ended_sessions().await?);
+}
+
+// Using up the link comes after the save, and its failure fails the reset,
+// but only once whoever knew the old password is signed out.
+#[laravel::test(app = saving_then_dropping_the_links)]
+async fn a_reset_whose_link_cant_be_used_up_still_signs_out(
+    app: Application,
+) -> laravel::Result<()> {
+    let id = user(EMAIL).await?;
+    let (kind, now) = (support::MORPH_CLASS, laravel::now());
+    db::query!(
+        "INSERT INTO keyring_authenticators
+            (id, authenticatable_type, authenticatable_id, factor, name, confirmed_at, created_at, updated_at)
+        VALUES ('linked', {kind}, {id}, 'sso', 'GitHub', {now}, {now}, {now})"
+    )
+    .insert()
+    .await?;
+    php_reset_link(EMAIL, 0).await?;
+    let mut signed_in = Browser::new(&app, "Browser 1");
+    signed_in.sign_in(EMAIL, PASSWORD).await.assert_ok();
+
+    Browser::new(&app, "Browser 2")
+        .post("/reset-password", reset_form(NEW_PASSWORD))
+        .await
+        .assert_server_error();
+
+    assert_eq!(ended_sessions().await?, ["password_reset"]);
+    let linked = db::query!("SELECT COUNT(*) FROM keyring_authenticators WHERE factor = 'sso'")
+        .scalar::<i64>()
+        .await?;
+    assert_eq!(linked, Some(0));
+
+    Ok(())
+}
+
+// A client that goes away drops the request, but not the reset: it runs on
+// to its deadline, and signs out whoever knew the old password.
+#[laravel::test(app = saving_then_hanging)]
+async fn a_reset_whose_client_goes_away_still_signs_out(app: Application) -> laravel::Result<()> {
+    user(EMAIL).await?;
+    php_reset_link(EMAIL, 0).await?;
+    let mut signed_in = Browser::new(&app, "Browser 1");
+    signed_in.sign_in(EMAIL, PASSWORD).await.assert_ok();
+
+    let mut leaving = Browser::new(&app, "Browser 2");
+    let answered = tokio::time::timeout(
+        Duration::from_millis(500),
+        leaving.post("/reset-password", reset_form(NEW_PASSWORD)),
+    )
+    .await;
+    assert!(
+        answered.is_err(),
+        "the reset answered before the client went"
+    );
+
+    sessions_end(&["password_reset"]).await?;
+    assert_eq!(reset_links().await?, Some(0));
+
+    Ok(())
+}
+
+#[laravel::test(app = saving_then_hanging)]
+async fn a_change_whose_client_goes_away_still_ends_the_other_sessions(
+    app: Application,
+) -> laravel::Result<()> {
+    user(EMAIL).await?;
+    let mut browser = Browser::new(&app, "Browser 1");
+    let mut elsewhere = Browser::new(&app, "Browser 2");
+    browser.sign_in(EMAIL, PASSWORD).await.assert_ok();
+    elsewhere.sign_in(EMAIL, PASSWORD).await.assert_ok();
+
+    let answered = tokio::time::timeout(
+        Duration::from_millis(500),
+        browser.put("/user/password", change_form(PASSWORD, NEW_PASSWORD)),
+    )
+    .await;
+    assert!(
+        answered.is_err(),
+        "the change answered before the client went"
+    );
+
+    sessions_end(&["password_changed"]).await?;
+
+    Ok(())
+}
+
+static SETTLE_LANDS: Notify = Notify::const_new();
+
+fn saving_late_to_settle() -> Application {
+    let app = support::configure_with(
+        |keyring| {
+            keyring.features.reset_passwords = true;
+            keyring.features.email_changes = true;
+        },
+        |provider| provider.reset_user_passwords_using(SavesLate(&SETTLE_LANDS)),
+    )
+    .create();
+    app.freeze_second();
+    app
+}
+
+// Signed out at the deadline, whoever knew the old password can sign in
+// with it again until the late write lands. What they start meanwhile goes
+// on the first request once it has, theirs included.
+#[laravel::test(app = saving_late_to_settle)]
+async fn what_the_old_password_starts_after_a_reset_stopped_early_goes_once_the_write_lands(
+    app: Application,
+) -> laravel::Result<()> {
+    let id = user(EMAIL).await?;
+    php_reset_link(EMAIL, 0).await?;
+    Browser::new(&app, "Browser 1")
+        .post("/reset-password", reset_form(NEW_PASSWORD))
+        .await
+        .assert_server_error();
+
+    let mut late = Browser::new(&app, "Browser 2");
+    late.sign_in(EMAIL, PASSWORD).await.assert_ok();
+    let (kind, now) = (support::MORPH_CLASS, laravel::now());
+    db::query!(
+        "INSERT INTO keyring_authenticators
+            (id, authenticatable_type, authenticatable_id, factor, name, confirmed_at, created_at, updated_at)
+        VALUES ('linked', {kind}, {id}, 'sso', 'GitHub', {now}, {now}, {now})"
+    )
+    .insert()
+    .await?;
+    let until =
+        laravel::time::Timestamp::from_second(now.timestamp().as_second() + 86_400).unwrap();
+    crate::email_changes::PhpChange {
+        owner: id,
+        from: EMAIL,
+        to: "intruder@example.test",
+        n: 1,
+        needs_current: false,
+        applied_ago: None,
+        created_ago: 0,
+        signed_in_ago: Some(0),
+    }
+    .store()
+    .await?;
+    db::query!(
+        "INSERT INTO keyring_devices
+            (id, authenticatable_type, authenticatable_id, token_hash, trusted_until, created_at, updated_at)
+        VALUES ('device', {kind}, {id}, 'hash', {until}, {now}, {now})"
+    )
+    .update()
+    .await?;
+
+    land(&SETTLE_LANDS, id).await?;
+    assert!(!late.signed_in().await);
+
+    let linked = db::query!("SELECT COUNT(*) FROM keyring_authenticators WHERE factor = 'sso'")
+        .scalar::<i64>()
+        .await?;
+    assert_eq!(linked, Some(0));
+    assert!(
+        laravel_keyring::pending_email_change(&the_user().await?)
+            .await?
+            .is_none()
+    );
+    let trusted =
+        db::query!("SELECT COUNT(*) FROM keyring_devices WHERE trusted_until IS NOT NULL")
+            .scalar::<i64>()
+            .await?;
+    assert_eq!(trusted, Some(0));
+    assert!(
+        db::query!("SELECT COUNT(*) FROM keyring_sessions WHERE revoked_at IS NULL")
+            .scalar::<i64>()
+            .await?
+            == Some(0)
+    );
+
+    Ok(())
+}
+
+static ANNOUNCE_LANDS: Notify = Notify::const_new();
+
+fn saving_late_to_announce() -> Application {
+    let app = support::configure_with(
+        |keyring| keyring.features.reset_passwords = true,
+        |provider| provider.reset_user_passwords_using(SavesLate(&ANNOUNCE_LANDS)),
+    )
+    .create();
+    app.freeze_second();
+    app
+}
+
+/// The types of the security log's entries, oldest first.
+async fn logged() -> laravel::Result<Vec<String>> {
+    db::query!("SELECT type FROM keyring_events ORDER BY id")
+        .select()
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("type"))
+        .collect()
+}
+
+/// The kinds of the security notices sent, in order, but for the new
+/// devices the test's browsers sign in from.
+fn noticed(
+    notifications: &laravel::notification::NotificationFake,
+) -> Vec<laravel_keyring::notifications::NoticeKind> {
+    notifications
+        .sent::<laravel_keyring::notifications::SecurityNotice>()
+        .iter()
+        .map(|sent| sent.notification().kind)
+        .filter(|kind| *kind != laravel_keyring::notifications::NoticeKind::NewDevice)
+        .collect()
+}
+
+// A reset stopped early is said as one whose outcome is unknown: logged as
+// `password_outcome_unknown` and emailed. Once the password turns out to
+// have changed, it's said as a reset, once.
+#[laravel::test(app = saving_late_to_announce)]
+async fn a_reset_stopped_early_is_said_as_unknown_and_then_as_a_reset_once_it_lands(
+    app: Application,
+) -> laravel::Result<()> {
+    use laravel_keyring::notifications::NoticeKind;
+
+    let id = user(EMAIL).await?;
+    let notifications = laravel::notification::fake();
+    php_reset_link(EMAIL, 0).await?;
+    Browser::new(&app, "Browser 1")
+        .post("/reset-password", reset_form(NEW_PASSWORD))
+        .await
+        .assert_server_error();
+
+    assert!(
+        logged()
+            .await?
+            .contains(&"password_outcome_unknown".to_owned())
+    );
+    assert!(!logged().await?.contains(&"password_reset".to_owned()));
+    let via = db::query!("SELECT meta FROM keyring_events WHERE type = 'password_outcome_unknown'")
+        .scalar::<serde_json::Value>()
+        .await?;
+    assert_eq!(via, Some(json!({ "via": "reset" })));
+    assert_eq!(
+        noticed(&notifications),
+        [NoticeKind::PasswordOutcomeUnknown]
+    );
+
+    let mut late = Browser::new(&app, "Browser 2");
+    late.sign_in(EMAIL, PASSWORD).await.assert_ok();
+    land(&ANNOUNCE_LANDS, id).await?;
+    assert!(!late.signed_in().await);
+    let mut after = Browser::new(&app, "Browser 3");
+    after.sign_in(EMAIL, NEW_PASSWORD).await.assert_ok();
+    assert!(after.signed_in().await);
+
+    let resets = logged()
+        .await?
+        .into_iter()
+        .filter(|kind| kind == "password_reset")
+        .count();
+    assert_eq!(resets, 1);
+    assert_eq!(
+        noticed(&notifications),
+        [
+            NoticeKind::PasswordOutcomeUnknown,
+            NoticeKind::PasswordChanged
+        ]
+    );
 
     Ok(())
 }
